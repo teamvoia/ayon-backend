@@ -1,13 +1,17 @@
 import asyncio
+import os
 
+from ayon_server.addons import AddonLibrary
 from ayon_server.api.system import require_server_restart
 from ayon_server.background.background_worker import BackgroundWorker
+from ayon_server.config import get_addons_dir
 from ayon_server.events import EventStream
 from ayon_server.installer.addons import install_addon_from_url, unpack_addon
 from ayon_server.installer.dependency_packages import download_dependency_package
 from ayon_server.installer.installers import download_installer
 from ayon_server.lib.postgres import Postgres
 from ayon_server.logging import log_traceback, logger
+from ayon_server.utils import create_background_task
 
 from .addons import AddonZipInfo
 
@@ -40,7 +44,7 @@ class BackgroundInstaller(BackgroundWorker):
         logger.debug("Background installer: enqueuing event", event_id=event_id)
         await self.event_queue.put(event_id)
 
-    async def process_event(self, event_id: str) -> None:
+    async def process_event(self, event_id: str, *, no_queue: bool = False) -> None:
         res = await Postgres().fetch(
             " SELECT topic, status, summary, retries FROM events WHERE id = $1 ",
             event_id,
@@ -62,15 +66,13 @@ class BackgroundInstaller(BackgroundWorker):
         logger.info(f"Background installer: processing {topic}", event_id=event_id)
 
         if topic == "addon.install":
-            await unpack_addon(
-                event_id,
-                AddonZipInfo(**summary),
-            )
-            self.restart_needed = True
+            zip_info = AddonZipInfo(**summary)
+            await self.activate_addon(zip_info, await unpack_addon(event_id, zip_info))
 
         elif topic == "addon.install_from_url":
-            await install_addon_from_url(event_id, summary["url"])
-            self.restart_needed = True
+            await self.activate_addon(
+                *await install_addon_from_url(event_id, summary["url"])
+            )
 
         elif topic == "dependency_package.install_from_url":
             await download_dependency_package(event_id, summary["url"])
@@ -83,7 +85,32 @@ class BackgroundInstaller(BackgroundWorker):
             event_id=event_id,
         )
 
-        asyncio.create_task(handle_need_restart(self))
+        if no_queue and self.restart_needed:
+            await require_server_restart(
+                None, "Restart the server to apply the addon changes."
+            )
+        else:
+            create_background_task(handle_need_restart(self))
+
+    async def activate_addon(
+        self, zip_info: AddonZipInfo, replaced: bool | None
+    ) -> None:
+        version_dir = os.path.join(
+            get_addons_dir() or "", zip_info.name, zip_info.version
+        )
+        known = version_dir in AddonLibrary.getinstance().known_dirs
+        if replaced is False and not known:
+            # A new version: every server loads it live (see lifespan.py).
+            # A known one was deleted (or failed) earlier and is still in memory.
+            await EventStream.dispatch(
+                "addon.hot_load",
+                description=f"Loading addon {zip_info.name} {zip_info.version}",
+                summary={"name": zip_info.name, "version": zip_info.version},
+            )
+            return
+        # Loaded modules cannot be replaced, and a failed unpack may have
+        # removed the previous files: restart
+        self.restart_needed = True
 
     async def run(self) -> None:
         # load past unprocessed events
@@ -118,6 +145,8 @@ class BackgroundInstaller(BackgroundWorker):
                     status="failed",
                     description=f"Failed to process event: {e}",
                     retries=r[0]["retries"] + 1,
+                    sender="background-installer",
+                    sender_type="system",
                 )
                 await self.enqueue(event_id)
 
