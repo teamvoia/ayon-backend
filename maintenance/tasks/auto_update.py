@@ -1,150 +1,173 @@
+import asyncio
+import sys
 import time
 
-import httpx
-
-from ayon_server.addons.library import AddonLibrary
-from ayon_server.config import ayonconfig
+from ayon_server.addons import AddonLibrary
+from ayon_server.events import EventStream
 from ayon_server.exceptions import NotFoundException
-from ayon_server.helpers.cloud import CloudUtils
+from ayon_server.helpers.cloud import AddonUpdateModel, CloudUtils
 from ayon_server.helpers.download_addon import download_addon
 from ayon_server.helpers.get_downloaded_addons import get_downloaded_addons
 from ayon_server.helpers.migrate_addon_settings import migrate_addon_settings
+from ayon_server.helpers.replicas import ServerReplicas
 from ayon_server.lib.postgres import Postgres
-from ayon_server.logging import logger
-from ayon_server.version import __version__ as ayon_version
+from ayon_server.logging import log_traceback, logger
 from maintenance.maintenance_task import StudioMaintenanceTask
 
-
-async def get_required_addons() -> list[dict[str, str]]:
-    url = f"{ayonconfig.ynput_cloud_api_url}/api/v1/me"
-    headers = await CloudUtils.get_api_headers()
-    headers["X-Ayon-Version"] = ayon_version
-    try:
-        async with httpx.AsyncClient() as client:
-            response = await client.get(url, headers=headers)
-            data = response.json()
-            return data.get("requiredAddons", [])
-    except Exception:
-        logger.debug("Failed to fetch required addons list")
-        return []
+# Hot load is triggered by an event, give every replica time to pick it up
+CONFIRM_TIMEOUT = 120
+CONFIRM_INTERVAL = 5
 
 
-async def get_download_url(addon_name: str, addon_version: str) -> str:
-    headers = await CloudUtils.get_api_headers()
-    headers["X-Ayon-Version"] = ayon_version
+async def get_production_addons() -> dict[str, str]:
+    res = await Postgres.fetchrow(
+        """
+        SELECT data->'addons' AS addons
+        FROM public.bundles
+        WHERE is_production
+        """
+    )
+    # A deleted addon is reported as missing, so Ynput Cloud offers its download
+    downloaded = set(get_downloaded_addons())
+    addons = (res and res["addons"]) or {}
+    return {k: v for k, v in addons.items() if v and (k, v) in downloaded}
 
-    async with httpx.AsyncClient(timeout=ayonconfig.http_timeout) as client:
-        endpoint = f"addons/{addon_name}/{addon_version}"
-        res = await client.get(
-            f"{ayonconfig.ynput_cloud_api_url}/api/v1/market/{endpoint}",
-            headers=headers,
-        )
-        data = res.json()
-        return data["url"]
 
-
-async def run_auto_update() -> None:
-    required_addons = await get_required_addons()
-
-    if not required_addons:
-        return
-
-    addon_library = AddonLibrary.getinstance()
-
-    bundle_addons_patch = {}
-
+async def download_updates(updates: list[AddonUpdateModel]) -> set[tuple[str, str]]:
+    """Download the missing versions, return the updates now on disk."""
     downloaded_addons = get_downloaded_addons()
-    for addon_name, addon_version in required_addons:
-        # Do we have the required addon downloaded?
-
-        if (addon_name, addon_version) not in downloaded_addons:
-            try:
-                url = await get_download_url(addon_name, addon_version)
-            except Exception:
-                logger.debug(
-                    f"Failed to get download URL for {addon_name} {addon_version}"
-                )
-                continue
-
+    for update in updates:
+        addon_name, addon_version = update.name, update.version
+        if (addon_name, addon_version) in downloaded_addons:
+            continue
+        try:
+            # A new version is hot-loaded by every replica after the install
             await download_addon(
                 addon_name=addon_name,
                 addon_version=addon_version,
-                url=url,
+                url=update.url,
                 no_queue=True,
             )
-            # Just download the addon. After restart, we'll be able to continue
+        except Exception as e:
+            logger.warning(f"Failed to download {addon_name} {addon_version}: {e}")
             continue
+        logger.debug(f"Downloaded addon update {addon_name} {addon_version}")
+    # A failed unpack doesn't raise, so check the disk
+    return {(u.name, u.version) for u in updates} & set(get_downloaded_addons())
 
-        # Addon is downloaded. Check if it's active
 
-        try:
-            addon = addon_library.addon(addon_name, addon_version)
-        except NotFoundException:
-            # Addon is downloaded, but not active. Server restart is needed
-            continue
-
-        # Addon is active. Check if it's in the production bundle
-
-        if await addon.is_production():
-            # Addon is active and in production we don't need to do anything
-            continue
-
-        logger.debug(
-            f"Required addon {addon_name} {addon_version} is not in production"
-        )
-
-        # Get the current production version of the addon
-
-        production_addon = await addon_library.get_production_addon(addon_name)
-        if production_addon is not None:
-            # There is a different version of the addon in production
-
-            logger.debug(
-                f"Migrating {addon_name} settings "
-                f" from {addon_version} to {production_addon.version}"
-            )
-            await migrate_addon_settings(
-                source_addon=production_addon,
-                target_addon=addon,
-                source_variant="production",
-                target_variant="production",
-            )
-
-        bundle_addons_patch[addon_name] = addon_version
-
-    if not bundle_addons_patch:
-        return
-
-    # Get the current production bundle
-
-    q = "SELECT name, data FROM public.bundles WHERE is_production = TRUE"
-    production_bundle = await Postgres.fetchrow(q)
-    if production_bundle:
-        data = production_bundle["data"]
-        data["addons"].update(bundle_addons_patch)
-
-        q = "UPDATE public.bundles SET data = $1 WHERE name = $2"
-        await Postgres.execute(q, data, production_bundle["name"])
-
-        for addon_name, addon_version in bundle_addons_patch.items():
-            logger.info(f"Updated production bundle with {addon_name} {addon_version}")
-
-    else:
-        ts = int(time.time())
-        bundle_name = f"default_bundle_{ts}"
-        bundle_data = {
-            "addons": bundle_addons_patch,
-            "dependency_packages": {},
-            "installer_version": None,
+async def wait_for_replicas(candidates: set[tuple[str, str]]) -> set[tuple[str, str]]:
+    """Return the candidates every ready replica has loaded."""
+    deadline = time.monotonic() + CONFIRM_TIMEOUT
+    while True:
+        replicas = [r async for r in ServerReplicas.iter()]
+        confirmed = {
+            c for c in candidates if ServerReplicas.loaded_everywhere(replicas, *c)
         }
-        q = """
-            INSERT INTO public.bundles (name, data, is_production)
-            VALUES ($1, $2, TRUE)
-        """
-        await Postgres.execute(q, bundle_name, bundle_data)
+        failed = {
+            c for c in candidates if ServerReplicas.broken_on(replicas, *c) is not None
+        }
+        if confirmed | failed >= candidates or time.monotonic() > deadline:
+            for name, version in candidates - confirmed:
+                # Next run retries (e.g. after the restart a failed load requested)
+                logger.warning(f"Addon {name} {version} not loaded on all replicas")
+            return confirmed
+        await asyncio.sleep(CONFIRM_INTERVAL)
 
-        for addon_name, addon_version in bundle_addons_patch.items():
-            logger.info(f"Created production bundle with {addon_name} {addon_version}")
+
+async def update_production_bundle(confirmed: set[tuple[str, str]]) -> None:
+    library = AddonLibrary.getinstance()
+    downloaded = set(get_downloaded_addons())
+    async with Postgres.transaction():
+        res = await Postgres.fetchrow(
+            """
+            SELECT name, data->'addons' AS addons
+            FROM public.bundles WHERE is_production FOR UPDATE
+            """
+        )
+        production_addons = dict((res and res["addons"]) or {})
+        changed = []
+        for addon_name, addon_version in sorted(confirmed):
+            if production_addons.get(addon_name) == addon_version:
+                continue
+            try:
+                addon = library.addon(addon_name, addon_version)
+            except NotFoundException:
+                # Outside the server (maintenance container) nothing hot-loads it
+                if not (loaded := AddonLibrary.load_version(addon_name, addon_version)):
+                    continue
+                addon = loaded
+            current = production_addons.get(addon_name)
+            if current and (addon_name, current) not in downloaded:
+                # Deleted from disk: no addon to migrate the settings with
+                logger.warning(
+                    f"{addon_name} {current} is not installed, "
+                    f"{addon_version} starts with default settings"
+                )
+            elif current:
+                logger.debug(
+                    f"Migrating {addon_name} settings from {current} to {addon_version}"
+                )
+                try:
+                    await migrate_addon_settings(
+                        source_addon=library.addon(addon_name, current),
+                        target_addon=addon,
+                        source_variant="production",
+                        target_variant="production",
+                    )
+                except Exception as e:
+                    log_traceback(f"Error migrating {addon_name} settings")
+                    logger.error(f"Unable to migrate {addon_name} settings: {e}")
+                    continue
+            production_addons[addon_name] = addon_version
+            changed.append(f"{addon_name} {addon_version}")
+
+        if not changed:
+            return
+
+        if res:
+            bundle_name = res["name"]
+            await Postgres.execute(
+                """
+                UPDATE public.bundles
+                SET data = jsonb_set(data, '{addons}', $1::jsonb),
+                    updated_at = NOW()
+                WHERE name = $2
+                """,
+                production_addons,
+                bundle_name,
+            )
+        else:
+            row = await Postgres.fetchrow(
+                """
+                INSERT INTO public.bundles (name, is_production, data)
+                VALUES (
+                    concat('InitialBundle_', extract(epoch from now())::int),
+                    TRUE,
+                    $1
+                )
+                RETURNING name
+                """,
+                {
+                    "addons": production_addons,
+                    "installer_version": None,
+                    "dependency_packages": {},
+                },
+            )
+            assert row, "INSERT ... RETURNING returns a row"
+            bundle_name = row["name"]
+
+    await AddonLibrary.clear_addon_list_cache()
+    await EventStream.dispatch(
+        "bundle.updated",
+        description=f"Addon updates in {bundle_name}: {', '.join(changed)}",
+        summary={
+            "name": bundle_name,
+            "changedFields": ["addons"],
+            "isProduction": True,
+        },
+    )
+    logger.info(f"Production bundle updated: {', '.join(changed)}")
 
 
 class AutoUpdate(StudioMaintenanceTask):
@@ -157,4 +180,25 @@ class AutoUpdate(StudioMaintenanceTask):
             # not connected to cloud. do nothing
             return
 
-        await run_auto_update()
+        try:
+            # TODO: blacklist from config (not part of the POC)
+            updates = await CloudUtils.get_addon_updates(
+                await get_production_addons(), blacklist=[]
+            )
+        except Exception as e:
+            logger.debug(f"Failed to get addon updates: {e}")
+            return
+
+        if not updates:
+            return
+
+        for update in updates:
+            logger.debug(f"Addon update available: {update.name} {update.version}")
+
+        if "--dry-run" in sys.argv:
+            return
+
+        # Only versions loaded by every replica go to production
+        candidates = await download_updates(updates)
+        if candidates and (confirmed := await wait_for_replicas(candidates)):
+            await update_production_bundle(confirmed)

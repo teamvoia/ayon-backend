@@ -1,4 +1,5 @@
 import asyncio
+import re
 import smtplib
 import ssl
 from concurrent.futures import ThreadPoolExecutor
@@ -12,8 +13,10 @@ import jinja2
 from pydantic import BaseModel, Field
 
 from ayon_server.config import ayonconfig
+from ayon_server.config.serverconfig import get_server_config
 from ayon_server.exceptions import AyonException
 from ayon_server.helpers.cloud import CloudUtils
+from ayon_server.helpers.email_text import html_to_text
 from ayon_server.logging import log_traceback, logger
 
 if TYPE_CHECKING:
@@ -58,8 +61,8 @@ async def is_mailing_enabled() -> MailingEnabled:
 
 
 class EmailRecipient(BaseModel):
-    email: str = Field(..., example="john.doe@example.com")
-    name: str = Field(..., example="John Doe")
+    email: str = Field(..., examples=["john.doe@example.com"])
+    name: str = Field(..., examples=["John Doe"])
 
 
 def build_body(
@@ -148,6 +151,10 @@ async def send_mail(
     if not mailing_enabled:
         raise AyonException("Email is not configured")
 
+    if html and not text:
+        # the templates in static/email render a text version of their own
+        text = html_to_text(html)
+
     recipient_list: list[str] = []
     for recipient in recipients:
         if isinstance(recipient, str):
@@ -185,16 +192,71 @@ async def send_mail(
         await send_api_email(recipient_list, subject, text, html)
 
 
+async def get_studio_logo_url(base_url: str | None) -> str:
+    file_name: str | None = None
+    if base_url:
+        config = await get_server_config()
+        customization = config.customization
+        file_name = customization.studio_logo
+    if not file_name:
+        return "https://static.ynput.io/AYON_whiteG_dot.png"
+    return f"{base_url}/static/customization/{file_name}"
+
+
 class EmailTemplate:
+    """Render AYON emails from the templates in static/email.
+
+    `plain=True` renders the plain text version of the same template: the
+    building blocks of components.jinja2 have a text form for it (`__plain__`).
+    """
+
     def __init__(self) -> None:
         # TODO: async rendering
-        self.env = jinja2.Environment(loader=jinja2.FileSystemLoader("static/email"))
+        # Values are escaped: names, comments and other user input end up in emails.
+        # Pass markupsafe.Markup for a value that is HTML already.
+        loader = jinja2.FileSystemLoader("static/email")
+        self.env = jinja2.Environment(loader=loader, autoescape=True)
+        # plain text is not HTML, nothing to escape there
+        self.plain_env = jinja2.Environment(loader=loader, autoescape=False)
 
-    async def render(self, template: str, context: dict[str, Any]) -> str:
-        # Render the template string
-        template_obj = self.env.from_string(template)
-        return template_obj.render(context)
+    async def _context(
+        self, context: dict[str, Any] | None, base_url: str | None, plain: bool
+    ) -> dict[str, Any]:
+        return {
+            "base_url": base_url,
+            "studio_logo_url": await get_studio_logo_url(base_url),
+            **(context or {}),
+            "__plain__": plain,
+        }
 
-    async def render_template(self, template_name: str, context: dict[str, Any]) -> str:
-        template = self.env.get_template(template_name)
-        return template.render(context)
+    async def render(
+        self,
+        template: str,
+        context: dict[str, Any] | None = None,
+        base_url: str | None = None,
+        *,
+        plain: bool = False,
+    ) -> str:
+        env = self.plain_env if plain else self.env
+        template_obj = env.from_string(template)
+        result = template_obj.render(await self._context(context, base_url, plain))
+        return tidy_text(result) if plain else result
+
+    async def render_template(
+        self,
+        template_name: str,
+        context: dict[str, Any] | None = None,
+        base_url: str | None = None,
+        *,
+        plain: bool = False,
+    ) -> str:
+        env = self.plain_env if plain else self.env
+        template = env.get_template(template_name)
+        result = template.render(await self._context(context, base_url, plain))
+        return tidy_text(result) if plain else result
+
+
+def tidy_text(text: str) -> str:
+    """Drop the indentation of the template and repeated empty lines."""
+    lines = [line.strip() for line in text.splitlines()]
+    return re.sub(r"\n{3,}", "\n\n", "\n".join(lines)).strip()

@@ -1,9 +1,15 @@
+import ipaddress
 from typing import Annotated, Any
+
+from pydantic import field_validator
 
 from ayon_server.enum.enum_item import EnumItem
 from ayon_server.lib.postgres import Postgres
 from ayon_server.lib.redis import Redis
 from ayon_server.settings import BaseSettingsModel, SettingsField
+from ayon_server.settings.overrides import extract_overrides
+
+from .ayonconfig import ayonconfig
 
 
 def get_frontend_flags_enum() -> list[EnumItem]:
@@ -66,6 +72,48 @@ class AuthenticationModel(BaseSettingsModel):
         ),
     ] = False
 
+    check_session_ip: Annotated[
+        bool,
+        SettingsField(
+            title="Check Session IP",
+            description="End a login session when the client IP address "
+            "changes. This stops a stolen access token from being used "
+            "from another network. Private addresses are never checked.",
+            default_factory=lambda: not ayonconfig.disable_check_session_ip,
+        ),
+    ]
+
+    session_ip_allowed_ranges: Annotated[
+        list[str],
+        SettingsField(
+            title="Allowed Session IP Ranges",
+            description="IP ranges in CIDR notation, for example "
+            "198.51.100.0/24. A session stays valid when the client IP "
+            "changes to another address in the same range. Use it when "
+            "workstations get a new public IP regularly.",
+            default_factory=lambda: [
+                r.strip()
+                for r in (ayonconfig.session_ip_allowed_ranges or "").split(",")
+                if r.strip()
+            ],
+        ),
+    ]
+
+    @field_validator("session_ip_allowed_ranges")
+    @classmethod
+    def validate_session_ip_allowed_ranges(cls, value: list[str]) -> list[str]:
+        result = []
+        for item in value:
+            item = item.strip()
+            if not item:
+                continue
+            try:
+                ipaddress.ip_network(item, strict=False)
+            except ValueError as e:
+                raise ValueError(f"Invalid IP range: {item}") from e
+            result.append(item)
+        return result
+
     # TODO: For future use
     # users_can_change_email: Annotated[
     #     bool,
@@ -100,6 +148,16 @@ class ChangelogSettingsModel(BaseSettingsModel):
     ] = True
 
 
+class CDNSettingsModel(BaseSettingsModel):
+    default_cdn_resolver_url: Annotated[
+        str,
+        SettingsField(
+            title="Default CDN Resolver URL",
+            placeholder=ayonconfig.default_project_storage_cdn_resolver,
+        ),
+    ] = ""
+
+
 class ServerConfigModel(BaseSettingsModel):
     _layout = "root"
 
@@ -108,6 +166,16 @@ class ServerConfigModel(BaseSettingsModel):
         SettingsField(
             description="The name of the studio",
             example="Ynput",
+        ),
+    ] = ""
+
+    server_url: Annotated[
+        str,
+        SettingsField(
+            title="Server URL",
+            description="Public URL of the server, used in links sent by email. "
+            "Set automatically when an administrator first opens the web interface.",
+            example="https://ayon.example.com",
         ),
     ] = ""
 
@@ -146,6 +214,15 @@ class ServerConfigModel(BaseSettingsModel):
         ),
     ]
 
+    cdn: Annotated[
+        CDNSettingsModel,
+        SettingsField(
+            title="CDN Settings",
+            description="Settings for the CDN resolver",
+            default_factory=CDNSettingsModel,
+        ),
+    ]
+
 
 def migrate_server_config(config_dict: dict[str, Any]) -> dict[str, Any]:
     """Migrate the server configuration from the old format to the new format."""
@@ -172,6 +249,15 @@ async def get_server_config_overrides() -> dict[str, Any]:
     return data
 
 
+async def get_authentication_config() -> AuthenticationModel:
+    """Return the authentication section of the server configuration.
+
+    Cheaper than get_server_config, so it can run on every request.
+    """
+    data = await get_server_config_overrides()
+    return AuthenticationModel(**(data.get("authentication") or {}))
+
+
 async def get_server_config() -> ServerConfigModel:
     """Return the server configuration."""
     data = await Redis.get_json("server", "config")
@@ -190,3 +276,35 @@ async def save_server_config_data(data: dict[str, Any]) -> None:
         data,
     )
     await build_server_config_cache()
+
+
+def _recursive_merge(base: dict[str, Any], updates: dict[str, Any]) -> dict[str, Any]:
+    """Recursively merge updates into base dictionary."""
+    result = base.copy()
+    for key, value in updates.items():
+        if key in result and isinstance(result[key], dict) and isinstance(value, dict):
+            result[key] = _recursive_merge(result[key], value)
+        else:
+            result[key] = value
+    return result
+
+
+async def update_server_config(
+    updates: dict[str, Any],
+) -> None:
+    """Partially update the server configuration with the given updates.
+
+    Accepts a dictionary of updates in the same structure as the ServerConfigModel.
+    Keys that are not included in the updates will remain unchanged.
+    """
+
+    current_config = await get_server_config()
+    current_dict = current_config.model_dump()
+    updated_dict = _recursive_merge(current_dict, updates)
+
+    # Validate and normalize; also drops any unknown keys
+    original = ServerConfigModel()  # type: ignore[call-arg]
+    validated = ServerConfigModel(**updated_dict)
+
+    data = extract_overrides(original, validated)
+    await save_server_config_data(data)

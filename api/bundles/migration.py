@@ -1,6 +1,5 @@
 __all__ = ["migrate_settings"]
 
-import asyncio
 from typing import Any
 
 from ayon_server.addons.library import AddonLibrary
@@ -10,6 +9,7 @@ from ayon_server.exceptions import BadRequestException, NotFoundException
 from ayon_server.helpers.migrate_addon_settings import migrate_addon_settings
 from ayon_server.lib.postgres import Postgres
 from ayon_server.logging import logger
+from ayon_server.utils import create_background_task
 
 AddonVersionsDict = dict[str, str]
 
@@ -120,18 +120,21 @@ async def migrate_settings(
                 )
                 continue
 
-            # perform migration of addon settings
+            # perform migration of addon settings.
+            # Collect events of all addons: listeners of settings.changed
+            # (e.g. the simple actions cache) must hear about every addon.
 
-            events = await migrate_addon_settings(
+            addon_events = await migrate_addon_settings(
                 source_addon,
                 target_addon,
                 source_variant,
                 target_variant,
                 with_projects,
             )
+            events.extend(addon_events)
 
     if events:
-        asyncio.create_task(_dispatch_events(events, user_name))
+        create_background_task(_dispatch_events(events, user_name))
 
 
 async def migrate_server_addon_settings(
@@ -139,6 +142,8 @@ async def migrate_server_addon_settings(
     source_version: str,
     target_version: str,
     *,
+    source_variant: str = "production",
+    target_variant: str = "production",
     user: UserEntity | None = None,
 ) -> None:
     try:
@@ -150,16 +155,18 @@ async def migrate_server_addon_settings(
 
     logger.info(
         f"Migrating server addon settings for {addon_name} "
-        f"from {source_version} to {target_version}"
+        f"from {source_version} ({source_variant}) "
+        f"to {target_version} ({target_variant})"
     )
 
     events = await migrate_addon_settings(
         source_addon,
         target_addon,
-        source_variant="production",
-        target_variant="production",
+        source_variant=source_variant,
+        target_variant=target_variant,
         with_projects=True,
+        with_site_settings=target_variant == "production",
     )
     if events:
         user_name = user.name if user else None
-        asyncio.create_task(_dispatch_events(events, user_name))
+        create_background_task(_dispatch_events(events, user_name))

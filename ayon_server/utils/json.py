@@ -5,7 +5,7 @@ import json
 from collections.abc import Callable
 from typing import Any
 
-import orjson
+import meteorjson as orjson
 from pydantic import BaseModel
 
 
@@ -16,12 +16,12 @@ def isinstance_namedtuple(obj: Any) -> bool:
     )
 
 
-def json_default_handler(value: Any) -> Any:
+def json_default_handler(value: Any) -> list[Any] | dict[str, Any] | str:
     if isinstance_namedtuple(value):
         return list(value)
 
     if isinstance(value, BaseModel):
-        value.dict()
+        return value.model_dump()
 
     if isinstance(value, datetime.datetime):
         return value.isoformat()
@@ -32,7 +32,7 @@ def json_default_handler(value: Any) -> Any:
     raise TypeError(f"Type {type(value)} is not JSON serializable")
 
 
-def json_loads(data: str) -> Any:
+def json_loads(data: str | bytes) -> Any:
     """Load JSON data."""
     return orjson.loads(data)
 

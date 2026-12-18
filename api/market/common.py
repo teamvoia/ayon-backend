@@ -1,7 +1,6 @@
 from typing import Any
 
 import httpx
-import semver
 
 from ayon_server.addons.library import AddonLibrary
 from ayon_server.config import ayonconfig
@@ -21,6 +20,11 @@ async def get_market_data(
 ) -> dict[str, Any]:
     """Get data from the market API"""
 
+    if ayonconfig.offline_mode:
+        raise ServiceUnavailableException(
+            "AYON server is in offline mode. Marketplace is not available"
+        )
+
     endpoint = "/".join(args)
 
     try:
@@ -30,11 +34,14 @@ async def get_market_data(
 
     headers["X-Ayon-Version"] = ayon_version
 
-    async with httpx.AsyncClient(timeout=ayonconfig.http_timeout) as client:
-        res = await client.get(
-            f"{ayonconfig.ynput_cloud_api_url}/api/{api_version}/{endpoint}",
-            headers=headers,
-        )
+    try:
+        async with httpx.AsyncClient(timeout=ayonconfig.http_timeout) as client:
+            res = await client.get(
+                f"{ayonconfig.ynput_cloud_api_url}/api/{api_version}/{endpoint}",
+                headers=headers,
+            )
+    except httpx.ConnectError as e:
+        raise ServiceUnavailableException("Unable to reach AYON Market") from e
 
     if res.status_code == 401:
         raise ForbiddenException("Unauthorized instance")
@@ -75,14 +82,3 @@ async def get_local_production_addon_versions() -> dict[str, str]:
         return {}
 
     return res[0]["addons"] or {}
-
-
-def is_compatible(requirement: str | None = None) -> bool:
-    if requirement is None:
-        return True
-    conditions = requirement.split(",")
-    for condition in conditions:
-        condition = condition.strip()
-        if not semver.match(ayon_version, condition):
-            return False
-    return True

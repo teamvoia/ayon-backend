@@ -1,10 +1,11 @@
 """Server configuration object"""
 
+import ipaddress
 import os
 from typing import Literal
 
 from aiocache import caches
-from pydantic import BaseModel, Field, validator
+from pydantic import BaseModel, Field, field_validator
 
 caches.set_config(
     {
@@ -78,7 +79,7 @@ class AyonConfig(BaseModel):
     redis_url: str = Field(
         default="redis://redis/",
         description="Connection string for Redis.",
-        example="redis://user:password123@redis.example.com:6379",
+        examples=["redis://user:password123@redis.example.com:6379"],
     )
 
     redis_channel: str = Field(
@@ -91,22 +92,67 @@ class AyonConfig(BaseModel):
         description="Redis keys prefix",
     )
 
+    redis_pool_size: int = Field(
+        100,
+        gt=0,
+        description=(
+            "Maximum number of Redis connections per server process. "
+            "When all of them are in use, requests wait for a free one."
+        ),
+        examples=[100],
+    )
+
+    redis_pool_timeout: int = Field(
+        20,
+        gt=0,
+        description="Seconds to wait for a free Redis connection before failing",
+        examples=[20],
+    )
+
+    redis_health_check_interval: int = Field(
+        30,
+        ge=0,
+        description=(
+            "Ping a pooled Redis connection before using it when it has been "
+            "idle for longer than this many seconds. Detects connections to "
+            "a Redis master that is gone (e.g. after a failover). 0 disables it."
+        ),
+        examples=[30],
+    )
+
+    redis_retries: int = Field(
+        3,
+        ge=0,
+        description=(
+            "How many times a Redis command is retried on a new connection "
+            "after a connection error or timeout"
+        ),
+        examples=[3],
+    )
+
     postgres_url: str = Field(
         default="postgres://ayon:ayon@postgres/ayon",
         description="Connection string for Postgres.",
-        example="postgres://user:password123@postgres.example.com:5432/ayon",
+        examples=["postgres://user:password123@postgres.example.com:5432/ayon"],
     )
 
     postgres_pool_size: int = Field(
         64,
         description="Postgres connection pool size",
-        example=64,
+        examples=[64],
     )
 
     postgres_pool_timeout: int = Field(
         20,
         description="Postgres connection pool timeout",
-        example=20,
+        examples=[20],
+    )
+
+    postgres_read_timeout: int = Field(
+        120,
+        ge=0,
+        description="Statement timeout in seconds for streamed read queries. ",
+        examples=[120],
     )
 
     session_ttl: int = Field(
@@ -114,9 +160,27 @@ class AyonConfig(BaseModel):
         description="Session lifetime in seconds",
     )
 
+    trusted_proxy_hops: int = Field(
+        default=1,
+        ge=0,
+        description="Number of reverse proxies in front of the server. "
+        "The client IP is taken from X-Forwarded-For this many entries "
+        "from the end. Set to 0 when the server is accessed directly.",
+    )
+
     disable_check_session_ip: bool = Field(
         default=False,
-        description="Skip checking session IP match real IP",
+        description="Default for 'Check Session IP' in the server "
+        "configuration (disabled when true). The server configuration wins.",
+    )
+
+    session_ip_allowed_ranges: str | None = Field(
+        default=None,
+        description="Default for 'Allowed Session IP Ranges' in the "
+        "server configuration: comma separated IP ranges in CIDR notation, "
+        "for example '198.51.100.0/24,2001:db8::/32'. "
+        "The server configuration wins.",
+        examples=["198.51.100.0/24"],
     )
 
     max_concurent_user_sessions: int | None = Field(
@@ -138,7 +202,7 @@ class AyonConfig(BaseModel):
     motd: str | None = Field(
         default=None,
         description="Message of the day",
-        example="Welcome to Ayon!",
+        examples=["Welcome to Ayon!"],
     )
 
     motd_path: str | None = Field(
@@ -149,13 +213,13 @@ class AyonConfig(BaseModel):
     login_page_background: str | None = Field(
         default=None,
         description="Login page background image",
-        example="https://example.com/background.jpg",
+        examples=["https://example.com/background.jpg"],
     )
 
     login_page_brand: str | None = Field(
         default=None,
         description="Login page brand image",
-        example="https://example.com/brand.png",
+        examples=["https://example.com/brand.png"],
     )
 
     geoip_db_path: str = Field(
@@ -171,11 +235,6 @@ class AyonConfig(BaseModel):
     disable_rest_docs: bool = Field(
         default=False,
         description="Disable REST API documentation",
-    )
-
-    audit_trail: bool = Field(
-        default=True,
-        description="Enable audit trail",
     )
 
     openapi_include_internal_endpoints: bool = Field(
@@ -206,7 +265,7 @@ class AyonConfig(BaseModel):
     event_retention_days: int | None = Field(
         default=None,
         description="Number of days to keep events in the event log",
-        example=90,
+        examples=[90],
     )
 
     http_timeout: int = Field(
@@ -215,9 +274,13 @@ class AyonConfig(BaseModel):
         "to connect to external services",
     )
 
+    offline_mode: bool = Field(
+        False, description="Do not attempt to reach external services"
+    )
+
     ynput_cloud_api_url: str | None = Field(
-        "https://im.ynput.cloud",
-        description="YnputConnect URL",
+        "https://ynput.cloud",
+        description="Ynput Cloud URL",
     )
 
     disable_feedback: bool = Field(
@@ -253,7 +316,19 @@ class AyonConfig(BaseModel):
         description="Log level stored in the event stream",
     )
 
-    @validator("log_level", "log_level_db", pre=True)
+    @field_validator("session_ip_allowed_ranges", mode="before")
+    @classmethod
+    def validate_session_ip_allowed_ranges(cls, value: str | None) -> str | None:
+        if not value:
+            return None
+        for item in str(value).split(","):
+            if item.strip():
+                # raises ValueError for an invalid range
+                ipaddress.ip_network(item.strip(), strict=False)
+        return str(value)
+
+    @field_validator("log_level", "log_level_db", mode="before")
+    @classmethod
     def validate_log_level(cls, value: str) -> str:
         return value.upper()
 
@@ -272,6 +347,11 @@ class AyonConfig(BaseModel):
     metrics_send_saturated: bool = Field(
         default=False,
         description="Send saturated metrics to Ynput Cloud",
+    )
+
+    metrics_disabled: bool = Field(
+        default=False,
+        description="Disable metrics collection and sending to Ynput Cloud",
     )
 
     # Email settings
@@ -306,6 +386,42 @@ class AyonConfig(BaseModel):
         description="Project files CDN resolver URL",
     )
 
+    thumbnail_size: int = Field(
+        default=500,
+        description="Max width/height of generated thumbnails in pixels",
+    )
+
+    filmstrip_frames: int = Field(
+        default=20,
+        ge=2,
+        le=100,
+        description="Number of frames sampled from a video reviewable "
+        "to create a filmstrip (hover-scrub thumbnail)",
+    )
+
+    filmstrip_frame_size: int = Field(
+        default=480,
+        ge=64,
+        le=1280,
+        description="Max width/height of a single filmstrip frame in pixels",
+    )
+
+    filmstrip_creation: Literal["auto", "on_upload", "off"] = Field(
+        default="auto",
+        description="When filmstrips are created. 'auto': when a reviewable "
+        "is uploaded and on the first request for older videos, "
+        "'on_upload': only when a reviewable is uploaded, "
+        "'off': never (existing filmstrips are still served)",
+    )
+
+    filmstrip_concurrency: int = Field(
+        default=2,
+        ge=1,
+        le=16,
+        description="Max number of filmstrips created at the same time "
+        "by one server instance. A 4K video takes up to ~0.6 GB of memory.",
+    )
+
     # Temporary / workarounds
 
     limit_user_visibility: bool = Field(
@@ -333,7 +449,18 @@ def load_config() -> AyonConfig:
             continue
 
         key = key.lower().removeprefix(prefix)
-        if key in AyonConfig.__fields__:
+        if key in AyonConfig.model_fields:
+            # Replace deprecated endpoints
+
+            if key == "ynput_cloud_api_url" and value == "https://im.ynput.cloud":
+                value = "https://ynput.cloud"
+
+            if (
+                key == "default_project_storage_cdn_resolver"
+                and value == "https://im.ynput.cloud/api/v1/cdn"
+            ):
+                value = "https://ynput.cloud/api/ayon/cdn"
+
             env_data[key] = value
 
     config = AyonConfig(**env_data)
